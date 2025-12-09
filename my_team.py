@@ -1,4 +1,3 @@
-# my_team.py
 # ---------------
 # Licensing Information:  You are free to use or extend these projects for
 # educational purposes provided that (1) you do not distribute or publish
@@ -18,6 +17,7 @@ from capture_agents import CaptureAgent
 from game import Directions, Actions
 from util import nearest_point
 
+# Final version: Balanced defensive + ofensive strategy
 
 #################
 # Team creation #
@@ -37,6 +37,7 @@ def create_team(first_index, second_index, is_red,
 # Helper methods #
 ##################
 
+# A* over entire map using maze distance as heuristic
 def a_star_path(agent, game_state, start, goal):
     start = nearest_point(start)
     goal = nearest_point(goal)
@@ -82,6 +83,63 @@ def get_visible_ghosts(agent, game_state):
         if not state.is_pacman and state.get_position() is not None:
             ghosts.append((state.get_position(), state.scared_timer))
     return ghosts
+
+
+def opportunistic_return_action(agent, game_state, my_pos, home_target, visible_ghosts,
+                                base_path_func, to_action_func, risk_map=None,
+                                max_extra_steps=4, path_prefix_len=8, food_radius=2):
+    """
+    Small detour while returning home to scoop nearby food if it is safe.
+    - base_path_func(start, goal) should return a list path (including goal).
+    - to_action_func(current, next_step) converts the first step into an action.
+    - Risk is avoided if a dangerous ghost is near or risk map marks the spot unsafe.
+    """
+    base_path = base_path_func(my_pos, home_target)
+    if not base_path:
+        return None
+
+    food_list = agent.get_food(game_state).as_list()
+    if not food_list:
+        return None
+
+    # Restrict search to early segment of return path to cap work
+    path_window = base_path[:max(1, path_prefix_len)]
+    base_len = len(base_path)
+
+    # Skip detours if an active ghost is already nearby
+    for g_pos, timer in visible_ghosts:
+        if timer == 0 and agent.get_maze_distance(my_pos, g_pos) <= 3:
+            return None
+
+    candidates = []
+    for food in food_list:
+        # Only consider food close to the current return path
+        dist_to_path = min(agent.get_maze_distance(food, step) for step in path_window)
+        if dist_to_path > food_radius:
+            continue
+
+        # Skip if visible dangerous ghost is close to that food
+        if any(timer == 0 and agent.get_maze_distance(food, g_pos) <= 3 for g_pos, timer in visible_ghosts):
+            continue
+
+        # Skip if risk map says unsafe
+        if risk_map is not None and risk_map.get(food, 0.0) > 0.15:
+            continue
+
+        detour_len = agent.get_maze_distance(my_pos, food) + agent.get_maze_distance(food, home_target)
+        if detour_len <= base_len + max_extra_steps:
+            path_to_food = base_path_func(my_pos, food)
+            path_to_home = base_path_func(food, home_target)
+            if path_to_food and path_to_home:
+                extra = detour_len - base_len
+                candidates.append((extra, agent.get_maze_distance(my_pos, food), food, path_to_food))
+
+    if not candidates:
+        return None
+
+    # Choose smallest detour, tie-breaking by closeness to current position
+    _, _, target_food, path_to_food = min(candidates, key=lambda x: (x[0], x[1]))
+    return to_action_func(my_pos, path_to_food[0])
 
 def _enemy_front_clear(self, game_state, my_pos, visible_ghosts):
     for pos, timer in visible_ghosts:
@@ -157,12 +215,12 @@ class DefensiveAgent(CaptureAgent):
         my_pos = game_state.get_agent_position(self.index)
         if my_pos is None:
             return Directions.STOP
+        visible_ghosts = get_visible_ghosts(self, game_state)
 
-        # SCARED STATE: If scared, switch to offensive mode immediately
+        # If scared, flee immediate ghosts; otherwise grab opportunistic food
         my_state = game_state.get_agent_state(self.index)
         if my_state.scared_timer > 0:
             # Check if danger nearby
-            visible_ghosts = get_visible_ghosts(self, game_state)
             dangerous_ghosts = [g for g in visible_ghosts if g[1] == 0]
             
             # If danger nearby, run away to safety (home)
@@ -179,7 +237,7 @@ class DefensiveAgent(CaptureAgent):
                              best_action = action
                  return best_action
             
-            # Otherwise, attack! But coordinate with teammate
+            # Attack mode when safe: pick food but avoid duplicating teammate target
             # Determine my target food
             food_list = self.get_food(game_state).as_list()
             if not food_list:
@@ -211,7 +269,7 @@ class DefensiveAgent(CaptureAgent):
                 return path_to_action(my_pos, path[0])
             return Directions.STOP
 
-        # RECOVERY: If we ended up on enemy side (e.g. after chasing scared ghosts), return home first
+        # If we drifted to enemy side, head back via boundary with optional food detour
         if not self._is_on_defense_side(game_state, my_pos):
             boundary = self._get_boundary_positions(game_state)
             if boundary:
@@ -219,9 +277,15 @@ class DefensiveAgent(CaptureAgent):
                  # Use global a_star_path because local _a_star_path is restricted
                  path = a_star_path(self, game_state, my_pos, best_exit)
                  if path:
+                     detour = opportunistic_return_action(
+                         self, game_state, my_pos, best_exit, visible_ghosts,
+                         lambda s, g: a_star_path(self, game_state, s, g),
+                         path_to_action)
+                     if detour:
+                         return detour
                      return path_to_action(my_pos, path[0])
 
-        # INVISIBLE INVADER DETECTION: Track food disappearance to infer enemy positions
+        # Track eaten defensive food to infer invisible invaders
         # Even if we can't see the enemy, we know they're near recently eaten food
         current_food = set(self.get_food_you_are_defending(game_state).as_list())
         if len(current_food) < len(self.prev_food):
@@ -236,19 +300,19 @@ class DefensiveAgent(CaptureAgent):
         else:
             self.last_eaten_food_pos = None
 
-        # Update probabilistic enemy tracking
+        # Refresh beliefs and teammate position snapshot
         self.update_beliefs(game_state)
         team_info = self._get_team_info(game_state)
         score = self.get_score(game_state)
 
-        # STRATEGY SWITCHING: Use different defensive approaches based on score
+        # If winning, use clustered defense with role assignment
         # When winning, use sophisticated multi-agent coordination
         if score > 0:
-            # 1. THREAT ASSESSMENT: Get invaders and prioritize them by danger level
+            # Compute prioritized invaders by food carried and escape distance
             invaders = self._get_all_invaders(game_state)
             prioritized_invaders = self._prioritize_invaders(game_state, invaders, my_pos)
             
-            # CRITICAL: IMMEDIATE KILL CHECK
+            # Immediate kill if any invader is adjacent
             # If any invader is adjacent, KILL IT immediately!
             if prioritized_invaders:
                 for inv_info in prioritized_invaders:
@@ -258,23 +322,22 @@ class DefensiveAgent(CaptureAgent):
                         path = self._a_star_path(game_state, my_pos, inv_info['invader']['pos'])
                         if path: return self._path_to_action(my_pos, path[0])
 
-            # 2. CLUSTERING ALGORITHM: Find critical food clusters to guard
+            # Rank defensive food clusters by density and proximity to border
             critical_clusters = self._find_critical_food_clusters(game_state)
             # Filter out empty clusters (density < 2 means no real cluster)
             critical_clusters = [c for c in critical_clusters if c['density'] >= 2]
             
-            # Check if there's a dense cluster (threshold: density >= 5)
+            # Flag existence of very dense clusters to drive role choices
             has_dense_cluster = critical_clusters and critical_clusters[0]['density'] >= 5
             
-            # 3. ROLE ASSIGNMENT: Coordinate with teammate to cover different areas
-            # Logic Update: if no dense cluster, prioritize Capsule protection based on proximity
+            # Assign roles with teammate; prefer capsule guarding when clusters are sparse
             
             my_role = self._assign_roles(game_state, my_pos, team_info, 
                                          prioritized_invaders, critical_clusters, has_dense_cluster)
             
-            # 5. Role-based actions
+            # Role execution below
             if my_role == 'guard_cluster':
-                # GUARD CLUSTER: Guard the dense cluster, kill nearby enemies
+                # Guard the densest cluster and intercept nearby invaders
                 
                 # If teammate is guarding capsule, we should prioritize clusters near the border
                 teammate_guarding_capsule = False
@@ -304,7 +367,7 @@ class DefensiveAgent(CaptureAgent):
                         if dist_to_cluster <= 6:
                             nearby_invaders.append((invader, inv_info['priority']))
                 
-                # If enemy is close, kill them!
+                # Chase highest-priority invader close to the cluster
                 if nearby_invaders:
                     target_invader = max(nearby_invaders, 
                                        key=lambda x: (x[1], -self.get_maze_distance(my_pos, x[0]['pos'])))[0]
@@ -312,7 +375,7 @@ class DefensiveAgent(CaptureAgent):
                     if path:
                         return self._path_to_action(my_pos, path[0])
                 
-                # No nearby enemies, return to guard position
+                # Otherwise sit on guard position near frontier food
                 if guard_pos:
                     if self.get_maze_distance(my_pos, guard_pos) > 0:
                         path = self._a_star_path(game_state, my_pos, guard_pos)
@@ -322,7 +385,7 @@ class DefensiveAgent(CaptureAgent):
                         return Directions.STOP
             
             elif my_role == 'guard_border':
-                # GUARD BORDER: Protect pellets near border
+                # Guard border pellets and punish invaders near exits
                 border_pos = self._get_border_guard_position(game_state, my_pos, team_info)
                 if border_pos:
                     # Check for enemies close to border (within 5 steps)
@@ -335,7 +398,7 @@ class DefensiveAgent(CaptureAgent):
                             if dist_to_border <= 5:
                                 nearby_invaders.append((invader, inv_info['priority']))
                     
-                    # If enemy is close to border, kill them!
+                    # Attack invaders approaching our boundary
                     if nearby_invaders:
                         target_invader = max(nearby_invaders, 
                                            key=lambda x: (x[1], -self.get_maze_distance(my_pos, x[0]['pos'])))[0]
@@ -343,7 +406,7 @@ class DefensiveAgent(CaptureAgent):
                         if path:
                             return self._path_to_action(my_pos, path[0])
                     
-                    # No nearby enemies, return to border position
+                    # Otherwise hold the chosen border tile
                     if self.get_maze_distance(my_pos, border_pos) > 0:
                         path = self._a_star_path(game_state, my_pos, border_pos)
                         if path:
@@ -352,12 +415,11 @@ class DefensiveAgent(CaptureAgent):
                         return Directions.STOP
             
             elif my_role == 'chase_food_carriers':
-                # CHASE FOOD CARRIERS: Constantly chase enemies, especially when food is eaten
+                # Chase food carriers with priority for recent eaten-food signals
                 
-                # Priority 1: Chase enemies that are eating food (detected via last_eaten_food_pos)
-                # IMMEDIATE RESPONSE: If food disappears, move there instantly
+                # If food vanished, rush that spot or inferred invader
                 if self.last_eaten_food_pos and self.last_eaten_timer > 0:
-                    # If we have an inferred invader at this position, chase it using smart tactics
+                    # Prefer smart chase if an inferred invader matches the eaten food
                     inferred_target = None
                     if prioritized_invaders:
                         for inv_info in prioritized_invaders:
@@ -378,7 +440,7 @@ class DefensiveAgent(CaptureAgent):
                         if path:
                             return self._path_to_action(my_pos, path[0])
                 
-                # Priority 2: Chase enemies that carry food
+                # Next chase visible food carriers
                 food_carriers = []
                 for inv_info in prioritized_invaders:
                     if inv_info['invader']['food_carried'] > 0:
@@ -392,7 +454,7 @@ class DefensiveAgent(CaptureAgent):
                         if action:
                             return action
                 
-                # Priority 3: Chase any visible invaders (even without food) to keep pressure
+                # Then chase any visible invaders not near guarded clusters
                 if prioritized_invaders:
                     # Filter out invaders near clusters (guard handles those)
                     available_invaders = []
@@ -416,7 +478,7 @@ class DefensiveAgent(CaptureAgent):
                             if action:
                                 return action
                 
-                # Priority 4: Patrol border if no enemies (NEVER STOP)
+                # Patrol border when idle to avoid stopping
                 border_pos = self._get_chaser_border_position(game_state, my_pos, critical_clusters, team_info)
                 if border_pos:
                     if self.get_maze_distance(my_pos, border_pos) > 0:
@@ -1865,7 +1927,7 @@ class OffensiveAgent(CaptureAgent):
         if my_pos is None:
             return Directions.STOP
 
-        # Track food for invisible enemy detection
+        # Track defensive food loss to infer unseen invaders
         current_food = set(self.get_food_you_are_defending(game_state).as_list())
         if len(current_food) < len(self.prev_food):
              eaten = self.prev_food - current_food
@@ -1878,12 +1940,11 @@ class OffensiveAgent(CaptureAgent):
         else:
             self.last_eaten_food_pos = None
 
-        # PROBABILISTIC TRACKING: Update enemy position beliefs and danger zones
-        # This allows us to avoid invisible enemies based on probability
+        # Update beliefs and risk map to avoid invisible defenders
         self.update_beliefs(game_state)
         self.risk_map = self.compute_risk_map(game_state)
         
-        # ADAPTIVE STRATEGY: Switch to defense when winning to protect lead
+        # If winning and not scared, switch to defensive behavior
         score = self.get_score(game_state)
         # Only play defense if winning AND NOT SCARED. If scared, attack!
         if score > 0 and my_state.scared_timer == 0:
@@ -1891,8 +1952,7 @@ class OffensiveAgent(CaptureAgent):
 
         my_pos = nearest_point(my_pos)
         
-        # ANTI-STUCK MECHANISM: Detect and escape from local minima/loops
-        # Tracks position history to detect oscillation
+        # Anti-stuck: detect oscillation and pick a far escape target
         self.history.append(my_pos)
         if len(self.history) > 20:
             self.history.pop(0)
@@ -1935,8 +1995,64 @@ class OffensiveAgent(CaptureAgent):
                 action = self._smart_move_toward(game_state, my_pos, closest_ghost[0], visible_ghosts)
                 if action: return action
 
-        # 2. Return Home
+        # 2. PRIORITY: Power Pellet Escape - When being chased with food, grab a capsule if reachable
+        # This is checked BEFORE return home to prevent ignoring power pellets while fleeing
+        dangerous_ghosts = [(g_pos, timer) for g_pos, timer in visible_ghosts if timer == 0]
+        if food_carried > 0 and dangerous_ghosts and my_state.is_pacman:
+            capsules = self.get_capsules(game_state)
+            if capsules:
+                # Find the closest ghost chasing us
+                closest_ghost_dist = min(self.get_maze_distance(my_pos, g_pos) for g_pos, _ in dangerous_ghosts)
+                
+                # Check if any capsule is reachable before the ghost catches us
+                # We can reach it if: our distance to capsule < ghost distance to capsule
+                # With a small safety margin to ensure we get there first
+                SAFETY_MARGIN = 1
+                best_escape_capsule = None
+                best_capsule_score = float('inf')
+                
+                for cap in capsules:
+                    my_dist_to_cap = self.get_maze_distance(my_pos, cap)
+                    # Check if we can reach capsule before any ghost
+                    can_reach_safely = True
+                    for g_pos, timer in dangerous_ghosts:
+                        if timer == 0:
+                            ghost_dist_to_cap = self.get_maze_distance(g_pos, cap)
+                            # We need to reach the capsule before the ghost
+                            if my_dist_to_cap >= ghost_dist_to_cap - SAFETY_MARGIN:
+                                can_reach_safely = False
+                                break
+                    
+                    if can_reach_safely:
+                        # Prioritize capsules that are closer to us and give more "escape value"
+                        # Score = distance to capsule (lower is better)
+                        # Bonus for being close (more urgent = higher priority)
+                        capsule_score = my_dist_to_cap
+                        
+                        # Extra priority if ghost is very close (desperate situation)
+                        if closest_ghost_dist <= 3:
+                            capsule_score -= 5  # Strong incentive when in immediate danger
+                        
+                        # Extra priority based on food carried (more food = more reason to use capsule)
+                        capsule_score -= food_carried * 0.5  # More food = more incentive
+                        
+                        if capsule_score < best_capsule_score:
+                            best_capsule_score = capsule_score
+                            best_escape_capsule = cap
+                
+                if best_escape_capsule:
+                    action = self._smart_move_toward(game_state, my_pos, best_escape_capsule, visible_ghosts)
+                    if action:
+                        return action
+
+        # 3. Return Home
         if my_state.is_pacman and self._should_return_home(food_carried, dist_to_home, visible_ghosts, score):
+            detour = opportunistic_return_action(
+                self, game_state, my_pos, self.start, visible_ghosts,
+                lambda s, g: self._safe_a_star_path(game_state, s, g, visible_ghosts),
+                self._path_to_action, risk_map=self.risk_map)
+            if detour:
+                return detour
             action = self._smart_move_toward(game_state, my_pos, self.start, visible_ghosts)
             if action: return action
             # If blocked returning home, try to survive/escape
@@ -1944,13 +2060,13 @@ class OffensiveAgent(CaptureAgent):
             action = self._move_toward_escape(game_state, my_pos, self.escape_target)
             if action: return action
 
-        # 3. Capsules
+        # 4. Capsules (normal priority when not fleeing)
         capsule = self._find_best_capsule(game_state, my_pos, visible_ghosts)
         if capsule:
             action = self._smart_move_toward(game_state, my_pos, capsule, visible_ghosts)
             if action: return action
 
-        # 4. Food
+        # 5. Food
         target = self._find_best_food_cluster(game_state, my_pos, visible_ghosts, score)
         if target:
             action = self._smart_move_toward(game_state, my_pos, target, visible_ghosts)
@@ -1961,7 +2077,7 @@ class OffensiveAgent(CaptureAgent):
                 action = self._move_toward_escape(game_state, my_pos, self.escape_target)
                 if action: return action
 
-        # 5. Boundary Entry
+        # 6. Boundary Entry
         boundary_pos = self._get_enemy_boundary(game_state, my_pos)
         if boundary_pos:
             action = self._decide_boundary_entry(game_state, my_pos, boundary_pos, visible_ghosts)
@@ -2027,6 +2143,7 @@ class OffensiveAgent(CaptureAgent):
         return None
 
     def _safe_a_star_path(self, game_state, start, goal, visible_ghosts):
+        # A* that prunes tiles occupied by active ghosts and their neighbors
         start = nearest_point(start)
         goal = nearest_point(goal)
         if start == goal: return []
@@ -2105,6 +2222,7 @@ class OffensiveAgent(CaptureAgent):
         return "losing"
 
     def _should_return_home(self, food_carried, dist_to_home, visible_ghosts, score):
+        # Decide whether to cash in food based on lead/deficit and nearby danger
         aggressiveness = self._get_aggressiveness(self.get_current_observation())
         my_pos = self.get_current_observation().get_agent_position(self.index)
         if my_pos is None:
@@ -2172,6 +2290,7 @@ class OffensiveAgent(CaptureAgent):
 
 
     def _find_best_food_cluster(self, game_state, my_pos, visible_ghosts, score):
+        # Select food target balancing distance, density, and safety by score state
         aggressiveness = self._get_aggressiveness(game_state)
 
         food_list = self.get_food(game_state).as_list()
@@ -2243,6 +2362,7 @@ class OffensiveAgent(CaptureAgent):
 
 
     def _find_best_capsule(self, game_state, my_pos, visible_ghosts):
+        # Choose power pellet opportunistically, weighting danger and score state
         aggressiveness = self._get_aggressiveness(game_state)
         capsules = self.get_capsules(game_state)
         score = self.get_score(game_state)
